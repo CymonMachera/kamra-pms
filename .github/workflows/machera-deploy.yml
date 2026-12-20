@@ -143,7 +143,7 @@ jobs:
               B=/root/backups/kamra
               mkdir -p $B
               docker compose exec -T db sh -c \
-                'mysqldump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --routines --events --all-databases' \
+                'mariadb-dump -uroot -p"$MYSQL_ROOT_PASSWORD" --single-transaction --routines --events --all-databases' \
                 | gzip > $B/kamra-db-$STAMP.sql.gz
               # gzip hides a failed dump - check it really holds tables
               zcat $B/kamra-db-$STAMP.sql.gz | grep -q "CREATE TABLE" \
