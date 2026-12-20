@@ -85,6 +85,11 @@ jobs:
     needs: build
     if: ${{ !inputs.tune_server && !inputs.seed_lodge }}
     runs-on: ubuntu-latest
+    # the run's own GITHUB_TOKEN pulls the image: it expires when the job ends,
+    # so no long-lived registry token is ever stored on the server
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
 
@@ -150,8 +155,9 @@ jobs:
               echo "Kamra backup: $(ls -lh $B/kamra-*-$STAMP.* | awk '{print $5, $9}' | tr '\n' ' ')"
             fi
 
-            echo "${{ secrets.GHCR_PULL_TOKEN }}" | docker login ghcr.io -u cymonmachera --password-stdin
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
             docker compose pull
+            docker logout ghcr.io
             docker compose up -d
             sleep 15
 
@@ -187,6 +193,11 @@ jobs:
               if [ "$code" != "200" ]; then
                 echo "Kamra not healthy (HTTP $code) - vhost left unchanged"
                 exit 1
+              fi
+              # fresh server: get the TLS certificate the vhost points at
+              if [ ! -e /etc/letsencrypt/live/$SITE/fullchain.pem ]; then
+                command -v certbot >/dev/null || apt-get install -y -qq nginx certbot python3-certbot-nginx >/dev/null
+                certbot certonly --nginx -d "$SITE" --non-interactive --agree-tos $([ -d /etc/letsencrypt/accounts ] || echo --register-unsafely-without-email)
               fi
               cp -f /etc/nginx/sites-available/citizen.conf /root/backups/nginx-citizen.conf.bak 2>/dev/null || true
               cp nginx-citizen.conf /etc/nginx/sites-available/citizen.conf
