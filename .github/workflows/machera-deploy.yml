@@ -156,7 +156,8 @@ jobs:
             fi
 
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            docker compose pull
+            # GHCR over IPv6 sometimes resets mid-download: retry
+            for i in 1 2 3 4; do docker compose pull && break; [ $i = 4 ] && exit 1; sleep 15; done
             docker logout ghcr.io
             docker compose up -d
             sleep 15
