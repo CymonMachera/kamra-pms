@@ -44,7 +44,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_to_date, cint, now_datetime
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 
 WEBHOOK = "Outbound Webhook"
 DELIVERY = "Outbound Webhook Delivery"
@@ -69,6 +69,7 @@ EVENTS: dict[str, str] = {
 	"deposit.refunded": "An advance still held for an arrival, or a security deposit, was refunded.",
 	"ar.bill_created": "A bill was moved to a company's city ledger (AR) account.",
 	"ar.payment_recorded": "A company's payment was recorded against its AR account.",
+	"ar.payment_reversed": "A company's payment was reversed (a bounced cheque, the wrong account) and the bills it paid are owed again.",
 	"cashier.session_closed": "A cashier counted the drawer and closed the till.",
 	"group.block_released": "A group's cutoff passed and its unpicked rooms went back on sale.",
 }
@@ -136,6 +137,61 @@ def _allow_http() -> bool:
 def _allow_private() -> bool:
 	# local testing only (a receiver on the dev box); never set in production
 	return bool(cint(frappe.conf.get("kamra_webhooks_allow_private")))
+
+
+def _guarded_adapter():
+	"""A requests adapter that checks the address it actually connected to
+	against the same blocklist, before anything is sent. validate_target_url
+	looked at one DNS answer; the connect resolves again, so a short-TTL
+	host could rebind to an internal address in between. TLS still checks
+	the certificate against the hostname."""
+	from requests.adapters import HTTPAdapter
+	from urllib3.connection import HTTPConnection, HTTPSConnection
+	from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+	from urllib3.exceptions import NewConnectionError
+
+	class Checked:
+		def _new_conn(self):
+			sock = super()._new_conn()
+			if _ip_blocked(sock.getpeername()[0]):
+				sock.close()
+				raise NewConnectionError(
+					self, "Refused: the host resolved to a private or internal address.")
+			return sock
+
+	pools = {
+		"http": type("Pool", (HTTPConnectionPool,), {
+			"ConnectionCls": type("Conn", (Checked, HTTPConnection), {})}),
+		"https": type("Pool", (HTTPSConnectionPool,), {
+			"ConnectionCls": type("Conn", (Checked, HTTPSConnection), {})}),
+	}
+
+	class Adapter(HTTPAdapter):
+		def init_poolmanager(self, *args, **kwargs):
+			super().init_poolmanager(*args, **kwargs)
+			self.poolmanager.pool_classes_by_scheme = pools
+
+	return Adapter()
+
+
+def safe_request(method: str, url: str, **kwargs):
+	"""requests.request for a URL that passed validate_target_url, refusing a
+	connect that lands on a non-public address (DNS rebinding)."""
+	import requests
+	if _allow_private():
+		return requests.request(method, url, **kwargs)
+	with requests.Session() as s:
+		# a proxy from HTTP(S)_PROXY would be what we connect to, not the
+		# target: the guard can't see the real address, so no proxies here
+		s.trust_env = False
+		adapter = _guarded_adapter()
+		s.mount("http://", adapter)
+		s.mount("https://", adapter)
+		return s.request(method, url, **kwargs)
+
+
+def safe_post(url: str, **kwargs):
+	return safe_request("POST", url, **kwargs)
 
 
 def validate_target_url(url: str | None) -> str:
@@ -416,7 +472,8 @@ def emit_rate_overridden(property: str, data: dict) -> list[str]:
 def emit_approval(event: str, req) -> list[str]:
 	"""approval.requested / approval.decided for an Allowance Request."""
 	return emit(event, req.property, {
-		"approval": req.name, "type": "allowance", "status": req.status,
+		"approval": req.name,
+		"type": "write_off" if req.get("kind") == "Write Off" else "allowance", "status": req.status,
 		"folio": req.folio, "reservation": req.get("reservation"),
 		"amount": _money(req.amount), "tax_rate": float(req.get("gst_rate") or 0),
 		"reason": req.get("reason"), "reason_code": req.get("reason_code"),
@@ -429,7 +486,7 @@ def emit_approval(event: str, req) -> list[str]:
 
 
 def emit_ar(event: str, property: str, data: dict) -> list[str]:
-	"""ar.bill_created / ar.payment_recorded."""
+	"""ar.bill_created / ar.payment_recorded / ar.payment_reversed."""
 	return emit(event, property, {**data, "currency": _currency(property)})
 
 
@@ -502,7 +559,7 @@ def deliver(delivery: str) -> dict:
 			raise frappe.ValidationError("Webhook has no signing secret - rotate it.")
 		body = (d.payload or "{}").encode()
 		ts = str(int(time.time()))
-		resp = requests.post(url, data=body, timeout=TIMEOUT, allow_redirects=False,
+		resp = safe_post(url, data=body, timeout=TIMEOUT, allow_redirects=False,
 		                     headers={
 			"Content-Type": "application/json",
 			"User-Agent": "Kamra-Webhooks/1",
@@ -591,14 +648,14 @@ def _log(action: str, name: str, property: str, rationale: str):
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin")
+@require_perm("Outbound Webhook", "configure")
 def webhook_events() -> list:
 	"""The events a webhook can subscribe to."""
 	return [{"event": k, "description": v} for k, v in EVENTS.items()]
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin")
+@require_perm("Outbound Webhook", "configure")
 def list_webhooks(property: str) -> list:
 	"""This property's webhook subscriptions (never the secrets)."""
 	return [_row(frappe.get_doc(WEBHOOK, n)) for n in frappe.get_all(
@@ -607,7 +664,7 @@ def list_webhooks(property: str) -> list:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def save_webhook(property: str, url: str, events, label: str | None = None,
                  active: int = 1, name: str | None = None) -> dict:
 	"""Create or update a subscription. A new one gets a signing secret,
@@ -632,7 +689,7 @@ def save_webhook(property: str, url: str, events, label: str | None = None,
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def rotate_webhook_secret(name: str, property: str | None = None) -> dict:
 	"""Issue a new signing secret (returned once); the old one stops working."""
 	doc = _own(WEBHOOK, name, property)
@@ -645,7 +702,7 @@ def rotate_webhook_secret(name: str, property: str | None = None) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def delete_webhook(name: str, property: str | None = None) -> dict:
 	"""Remove a subscription and its delivery log."""
 	doc = _own(WEBHOOK, name, property)
@@ -656,7 +713,7 @@ def delete_webhook(name: str, property: str | None = None) -> dict:
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def webhook_deliveries(property: str, webhook: str | None = None,
                        status: str | None = None, limit: int = 50) -> list:
 	"""The delivery log, newest first."""
@@ -673,7 +730,7 @@ def webhook_deliveries(property: str, webhook: str | None = None,
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def delivery_detail(delivery: str) -> dict:
 	"""One delivery with the exact payload that was (or will be) sent."""
 	d = frappe.get_doc(DELIVERY, delivery)
@@ -684,7 +741,7 @@ def delivery_detail(delivery: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def resend_delivery(delivery: str) -> dict:
 	"""Send a delivery again now - same event id, so the receiver can tell
 	it is the same event."""
@@ -698,7 +755,7 @@ def resend_delivery(delivery: str) -> dict:
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=_SCOPE)
+@require_perm("Outbound Webhook", "configure", scope=_SCOPE)
 def send_test_event(name: str, property: str | None = None) -> dict:
 	"""Send a signed `ping` to one endpoint right now and report the result."""
 	doc = _own(WEBHOOK, name, property)

@@ -11,10 +11,12 @@
   "category",
   "column_break_a",
   "uom",
+  "stock_qty",
   "rate",
   "cost_rate",
   "cost_gst_rate",
   "gst_rate",
+  "rates_include_tax",
   "sb_flags",
   "chargeable",
   "is_alcohol",
@@ -59,6 +61,12 @@
    "options": "Per Event\nPer Hour\nPer Day\nPer Pax\nPer Unit"
   },
   {
+   "fieldname": "stock_qty",
+   "fieldtype": "Int",
+   "label": "Units Owned",
+   "description": "How many the hotel owns. Set it and confirmed functions can't book more than this at the same time; 0 means not tracked."
+  },
+  {
    "fieldname": "rate",
    "fieldtype": "Currency",
    "label": "Rate",
@@ -81,6 +89,13 @@
    "fieldtype": "Percent",
    "label": "GST %",
    "default": "18"
+  },
+  {
+   "default": "0",
+   "description": "Rate already includes tax.",
+   "fieldname": "rates_include_tax",
+   "fieldtype": "Check",
+   "label": "Rates Include Tax"
   },
   {
    "fieldname": "sb_flags",
@@ -125,7 +140,7 @@
  ],
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2026-07-31 14:00:00.000000",
+ "modified": "2026-11-23 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Kamra",
  "name": "Banquet Service Item",

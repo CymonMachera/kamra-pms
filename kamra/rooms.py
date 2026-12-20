@@ -18,8 +18,9 @@ from frappe import _
 from frappe.utils import add_days, cint, date_diff, get_datetime, getdate, nowdate
 
 from kamra.api import HK_SUPERVISOR, _is_room_supervisor, _stay_balances
-from kamra.authz import ADMIN, assert_property_access, require_roles
+from kamra.authz import ADMIN, assert_property_access, require_perm
 from kamra.floors import floors_for
+from kamra.turnover import requires_inspection
 
 # who may look at rooms: the desk, housekeeping supervisors, night audit,
 # revenue, and the agent. Admins always pass.
@@ -75,13 +76,16 @@ def _room_or_404(room: str) -> dict:
 # --- the board -----------------------------------------------------------------
 
 @frappe.whitelist()
-@require_roles(*BOARD_ROLES)
+@require_perm("Room", "view_rooms")
 def rooms_board(property: str):
 	"""Every room of the property as a tile: housekeeping status, who is in
 	it, who arrives or leaves today, whether it is out of service, and its
-	open housekeeping task. One call, a fixed number of queries."""
+	open housekeeping task. One call, a fixed number of queries. "Today" is
+	the hotel's business date, as on In House, so the two agree until the
+	night audit rolls it."""
 	assert_property_access(property)
-	today = getdate(nowdate())
+	from kamra.business_date import get_business_date
+	today = getdate(get_business_date(property))
 	rooms = frappe.get_all(
 		"Room", filters={"property": property},
 		fields=["name", "room_number", "room_type", "floor",
@@ -156,6 +160,8 @@ def rooms_board(property: str):
 		# the Floor master's order (name, sort_order); rooms[].floor is unchanged
 		"floors": floors_for(property),
 		"can": _permissions(),
+		# inspections on: only a Ready room is sellable, Inspected is not used
+		"requires_inspection": requires_inspection(property),
 	}
 
 
@@ -171,7 +177,7 @@ def _permissions() -> dict:
 # --- one room ------------------------------------------------------------------
 
 @frappe.whitelist()
-@require_roles(*BOARD_ROLES)
+@require_perm("Room", "view_rooms")
 def room_detail(room: str):
 	"""Everything about one room right now: what it is, its status, who is
 	in it (with the balance), who arrives next, whether it is held out of
@@ -249,11 +255,12 @@ def room_detail(room: str):
 		"blocks": blocks,
 		"tasks": tasks,
 		"can": can,
+		"requires_inspection": requires_inspection(r.property),
 	}
 
 
 @frappe.whitelist()
-@require_roles(*BOARD_ROLES)
+@require_perm("Room", "view_rooms")
 def room_availability(room: str, start_date: str | None = None, days: int = 14):
 	"""This room, night by night: booked (by whom), held out of service, or
 	free. Same overlap rules as the tape chart and the block guard (the
@@ -365,7 +372,7 @@ def _parse_move(rationale: str) -> tuple[str | None, str | None]:
 
 
 @frappe.whitelist()
-@require_roles(*BOARD_ROLES)
+@require_perm("Room", "view_rooms")
 def room_history(room: str, limit: int = 15):
 	"""Who stayed in this room lately (nights, room revenue), who cleaned
 	and checked it and when, its service tickets, and the guests moved in
@@ -509,7 +516,7 @@ def _overlap(a_start, a_end, b_start, b_end) -> int:
 
 
 @frappe.whitelist()
-@require_roles(*BOARD_ROLES)
+@require_perm("Room", "view_rooms")
 def room_insights(property: str, days: int = 30, refresh: int = 0,
                   from_date: str | None = None, to_date: str | None = None):
 	"""Per-room numbers for the last `days` nights (7, 30, 90, 180 or 365,

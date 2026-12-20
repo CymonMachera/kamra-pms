@@ -9,7 +9,9 @@ STAFF_ROLES = ("Housekeeping Supervisor", "Night Auditor", "F&B Manager",
                # view-only owner (Machera): dashboards, never a write
                "Hotel Owner",
                # service account of a third-party POS (kamra.pos_interface)
-               "POS Integrator")
+               "POS Integrator",
+               # a unit owner's login (kamra.owners); desk_access stays off
+               "Owner")
 
 
 def after_install():
@@ -20,6 +22,7 @@ def after_install():
 	ensure_staff_roles()
 	ensure_mcp_roles()
 	ensure_user_fields()
+	ensure_role_profiles()
 
 
 def after_migrate():
@@ -31,6 +34,8 @@ def after_migrate():
 	ensure_staff_roles()
 	ensure_mcp_roles()
 	ensure_user_fields()
+	sync_permission_types()
+	ensure_role_profiles()
 
 
 def ensure_user_fields():
@@ -92,18 +97,29 @@ def _mirror_custom_perms(from_role: str, to_role: str):
 def _owner_read_custom_perms():
 	"""Machera: the view-only Hotel Owner reads the doctypes its JSON grants.
 	Where a site carries Custom DocPerms for one of them (they replace the
-	JSON perms), add a read/report/print row - never write - for the owner."""
-	for dt in frappe.get_all("DocPerm", filters={"role": "Hotel Owner", "read": 1},
-	                         pluck="parent"):
+	JSON perms), mirror the owner's JSON row - read/report/print plus the
+	view-only Permission Types (view_flash, view_cash_summary...) - and never
+	a write-type right."""
+	never = {"write", "create", "delete", "submit", "cancel", "amend", "import",
+	         "share", "set_user_permissions", "export", "email"}
+	custom_cols = {f.fieldname for f in frappe.get_meta("Custom DocPerm").fields
+	               if f.fieldtype == "Check"}
+	for row in frappe.get_all("DocPerm", filters={"role": "Hotel Owner", "read": 1,
+	                                              "permlevel": 0}, fields=["*"]):
+		dt = row.parent
 		if not frappe.db.exists("Custom DocPerm", {"parent": dt}):
 			continue
-		if frappe.db.exists("Custom DocPerm", {"parent": dt, "role": "Hotel Owner",
-		                                       "permlevel": 0}):
-			continue
-		frappe.get_doc({"doctype": "Custom DocPerm", "parent": dt,
-		                "parenttype": "DocType", "parentfield": "permissions",
-		                "role": "Hotel Owner", "permlevel": 0,
-		                "read": 1, "report": 1, "print": 1}).insert(ignore_permissions=True)
+		grant = {k: 1 for k, v in row.items()
+		         if k in custom_cols and k not in never and v == 1}
+		name = frappe.db.get_value("Custom DocPerm", {"parent": dt, "role": "Hotel Owner",
+		                                              "permlevel": 0})
+		if name:
+			frappe.db.set_value("Custom DocPerm", name, grant)
+		else:
+			frappe.get_doc({"doctype": "Custom DocPerm", "parent": dt,
+			                "parenttype": "DocType", "parentfield": "permissions",
+			                "role": "Hotel Owner", "permlevel": 0, **grant}
+			               ).insert(ignore_permissions=True)
 		frappe.clear_cache(doctype=dt)
 
 
@@ -167,3 +183,82 @@ def set_site_home_and_favicon():
 
 # Back-compat for patches that import the old name.
 set_site_favicon = set_site_home_and_favicon
+
+
+SYNCED_PTYPES = "kamra_synced_permission_types"
+# rights that only narrow what a role already sees: on first sync every role
+# that can read the doctype gets them, so nothing changes until the hotel
+# takes one away
+GRANT_TO_READERS = {("Guest", "view_contact")}
+
+
+def sync_permission_types():
+	"""Kamra's actions are Permission Types on its doctypes (require_perm),
+	granted in the doctype JSON. But a site that has edited a doctype in
+	Role Permission Manager has Custom DocPerms, which replace the JSON
+	perms wholesale - a Permission Type shipped later would grant nobody
+	there and the action would lock everyone but Administrator out. Copy
+	each new Permission Type's standard grants into the Custom DocPerms,
+	once per Permission Type; what the site changes afterwards is theirs."""
+	import json
+
+	done = set(json.loads(frappe.db.get_default(SYNCED_PTYPES) or "[]"))
+	ours = set(frappe.get_all("DocType", filters={"module": "Kamra"}, pluck="name"))
+	customised = set(frappe.get_all("Custom DocPerm", pluck="parent", distinct=True))
+	changed = False
+	for pt in frappe.get_all("Permission Type", fields=["name", "doc_type", "perm_type"]):
+		if pt.name in done or pt.doc_type not in ours:
+			continue
+		if pt.doc_type in customised:
+			for role in frappe.get_all("DocPerm", pluck="role", filters={
+					"parent": pt.doc_type, "permlevel": 0, pt.perm_type: 1}):
+				row = frappe.db.get_value("Custom DocPerm", {
+					"parent": pt.doc_type, "role": role, "permlevel": 0, "if_owner": 0})
+				if row:
+					frappe.db.set_value("Custom DocPerm", row, pt.perm_type, 1)
+				else:
+					frappe.get_doc({
+						"doctype": "Custom DocPerm", "parent": pt.doc_type,
+						"parenttype": "DocType", "parentfield": "permissions",
+						# Frappe wants one basic right per row: select only
+						# lets the role pick the record in a link field
+						"role": role, "permlevel": 0, "select": 1, pt.perm_type: 1,
+					}).insert(ignore_permissions=True)
+			if (pt.doc_type, pt.perm_type) in GRANT_TO_READERS:
+				# roles the hotel made itself read guests through Custom
+				# DocPerms only: they keep what they saw before this right
+				for row in frappe.get_all("Custom DocPerm", pluck="name", filters={
+						"parent": pt.doc_type, "permlevel": 0, "read": 1, pt.perm_type: 0}):
+					frappe.db.set_value("Custom DocPerm", row, pt.perm_type, 1)
+			changed = True
+		done.add(pt.name)
+	frappe.db.set_default(SYNCED_PTYPES, json.dumps(sorted(done)))
+	if changed:
+		frappe.clear_cache()
+
+
+# Job bundles: a Role Profile on a user sets their roles in one pick (Desk:
+# User > Role Profiles). Created once; the hotel edits them freely after.
+ROLE_PROFILES = {
+	"Receptionist": ("Front Desk",),
+	"Front Office Manager": ("Front Desk", "Night Auditor", "Revenue Manager"),
+	"Duty Manager": ("Front Desk", "Night Auditor", "Housekeeping Supervisor"),
+	"Night Auditor": ("Night Auditor", "Front Desk"),
+	# takes orders and charges bills to rooms (POS Order: take_orders),
+	# approves POS voids (POS Order: approve_voids), runs kitchen stock
+	# (Ingredient: manage_stock), the menu (Menu Item: edit_menu) and kitchen
+	# printers and stations (Kitchen Printer: configure_printers)
+	"F&B Manager": ("F&B Manager",),
+	"Finance Manager": ("Finance", "Night Auditor"),
+	"General Manager": ("Hotel Admin", "Finance"),
+}
+
+
+def ensure_role_profiles():
+	for name, roles in ROLE_PROFILES.items():
+		if frappe.db.exists("Role Profile", name):
+			continue
+		frappe.get_doc({
+			"doctype": "Role Profile", "role_profile": name,
+			"roles": [{"role": r} for r in roles],
+		}).insert(ignore_permissions=True)

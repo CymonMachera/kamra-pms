@@ -8,6 +8,12 @@ from frappe import _
 from frappe.model.document import Document
 
 SHORT_CODE = re.compile(r"^[A-Z0-9]{2,6}$")
+# The only tracking a hotel can set: IDs, never code. The booking pages share
+# an origin with the staff desk. Match with fullmatch.
+TRACKING_IDS = {
+	"ga4_measurement_id": re.compile(r"G-[A-Z0-9]{4,20}"),
+	"meta_pixel_id": re.compile(r"[0-9]{5,20}"),
+}
 
 
 def default_short_code(name: str, exclude: str | None = None) -> str:
@@ -35,6 +41,8 @@ def default_short_code(name: str, exclude: str | None = None) -> str:
 class Property(Document):
 	def validate(self):
 		self._validate_short_code()
+		self._validate_booking_language()
+		self._validate_tracking_ids()
 		# setup, Settings and the booking engine all save the hotel's phone
 		# here: read it with the hotel's own country (#468), as typed if not
 		if self.phone and (self.is_new() or self.has_value_changed("phone")
@@ -50,6 +58,14 @@ class Property(Document):
 			from kamra.property_presets import apply_kind_change
 			apply_kind_change(self)
 
+	def _validate_tracking_ids(self):
+		for field, pattern in TRACKING_IDS.items():
+			value = (self.get(field) or "").strip()
+			self.set(field, value)
+			if value and not pattern.fullmatch(value):
+				frappe.throw(_("{0} is not valid. GA4 looks like G-XXXXXXXXXX; a Meta Pixel ID is digits only.")
+				             .format(_(self.meta.get_label(field))))
+
 	def _validate_short_code(self):
 		# Numbers allowance vouchers (ALW-<code>-YY-#####). The series key
 		# holds the code, so a new code starts a new series and never
@@ -64,6 +80,19 @@ class Property(Document):
 		                                 "name": ("!=", self.name or "")}):
 			frappe.throw(_("Short code {0} is already used by another property.").format(code))
 		self.short_code = code
+
+	def _validate_booking_language(self):
+		# Empty follows the guest's browser. A value already stored stays
+		# saveable after that language is switched off, so the rest of the
+		# property can still be edited; choosing it again is refused.
+		raw = self.booking_language or ""
+		code = raw.strip().lower()
+		changed = self.is_new() or self.has_value_changed("booking_language") or code != raw
+		if code != raw:
+			self.booking_language = code
+		if code and changed:
+			from kamra.languages import assert_enabled_language
+			self.booking_language = assert_enabled_language(code)
 
 	def after_insert(self):
 		# A new property starts with allowances signed off by a Hotel Admin,

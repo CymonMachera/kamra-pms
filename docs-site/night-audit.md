@@ -62,8 +62,29 @@ What each check does when it finds something:
 | Rate variance and zero-rate rooms | Room nights posted away from the booked rate. |
 | Room status | Rooms where the front office and the room board disagree. |
 | Open tills | Type the counted cash and press **Count and close**. Blocks by default. |
+| Unusual against this property's history | Look at each flag: who or what it is about, why it was flagged, and the rows behind it. A warning, never a blocker. See below. |
 
 Every list can be searched and sorted.
+
+### Unusual against this property's history
+
+This check compares the business date with the property's own last 90 days,
+using the mean and standard deviation. It flags:
+
+- **Void spike / Allowance spike**: a user with at least 3 voids, or 3
+  allowances and discounts, in the day, more than 3 standard deviations
+  above their usual day. A user with less than 10 days of history is
+  compared with everyone's days.
+- **Till variance**: a till closed for the business date that is over or
+  short far more than this cashier's usual, or the property's.
+- **Unusual room rate**: a room night posted far above or below what that
+  room type usually posts.
+- **Repeated no-shows**: a travel agent, company or channel with at least 3
+  no-shows in 30 days, at 3 times the property's no-show rate or more.
+
+Each flag says what the usual is and lists the rows it is about. The check
+stays quiet until the property has 30 days of posted room nights, and can be
+switched off in Settings.
 
 **Mark no-show** applies the property's policy straight away: the stay
 becomes a No Show and the fee is posted on the business date, or waived
@@ -74,7 +95,22 @@ The same **Mark no-show** button is on the Arrivals card on **Today** (for
 an arrival due on or before the business date) and on the reservation
 page, for Front Desk and Night Auditor. Before anything posts, a confirm
 step shows the fee the policy will post with tax (or why there is none),
-what the guest already paid, and what is left over. After you confirm,
+what the guest already paid, and what is left over.
+
+The desk can choose instead of the policy:
+
+- **Void all remaining nights** (the usual choice), then the fee:
+  **Charge per policy**, **Charge one night** (the booked first night) or
+  **Charge nothing**.
+- **Keep the first night, void the rest**: the first night stays sold. It
+  posts as a room night at the booked rate, not as a fee, and nothing else
+  is charged.
+
+![The Mark no-show window: Void all remaining nights or Keep the first night, then Charge per policy, Charge one night or Charge nothing](/img/night-audit/no-show-choices.png)
+
+Anything other than **Void all remaining nights** with **Charge per
+policy** needs a reason, which goes on the record. The same people who
+mark the no-show make the choice. After you confirm,
 the room is free for a walk-in at once: the channels get the new
 availability and other open desk screens refresh.
 
@@ -262,9 +298,11 @@ that is actually due.
 | Extend unchecked-out departures one night | Settings → Front Desk → Night audit checklist | Off | On: a guest still checked in past their departure date gets one more night when the audit runs, through the same path as **Extend stay**, and that night is posted. A stay that can't be extended (the room is booked) stays on the checklist. The departures check lists these guests as a warning instead of a blocker. |
 | Flag in-house folios owing more than | Settings → Front Desk → Night audit checklist | 50000 | 0 turns the high-balance check off. |
 | Rate variance tolerance | Settings → Front Desk → Night audit checklist | 1 | How far (in currency units) a posted room night may be from the booked rate before it is listed. |
+| Flag what is unusual for this property | Settings → Front Desk → Night audit checklist | On | Off: the history check above is not run. It starts on its own after 30 days of posted room nights. |
 | Run the night audit automatically | Settings → Front Desk → Automatic night audit | On | Off: only staff close the day. |
 | Run at | Settings → Front Desk → Automatic night audit | 03:00 | Property local time. |
 | Wait after that time | Settings → Front Desk → Automatic night audit | 0 min | Up to 120 minutes extra, for outlets still posting. |
+| Block check-in while the night audit is overdue | Settings → Front Desk → Automatic night audit | On | See [Check-in while the audit is overdue](#check-in-while-the-audit-is-overdue). |
 | Scheduled audit when checks block | Settings → Front Desk → Night audit checklist | Run and report exceptions | Or **Hold and alert**. |
 | Mark no-shows | Settings → Front Desk → Night audit & no-shows | At audit for arrival date | **One day later** keeps the arrival Due In until the next day's audit. |
 | Hold late arrivals until the next audit | Settings → Front Desk → Night audit & no-shows | On | An arrival due on the day being closed stays Due In if it is flagged **Late arrival** or its ETA is later than the moment the audit runs. An ETA before 06:00 counts as after midnight. |
@@ -311,3 +349,23 @@ see [MCP tools](/mcp-tools#night-audit). The page's endpoints
 `eod_mark_no_show`, `eod_overview`, `night_audit_pack`,
 `night_audit_history`, `night_audit_schedule`) are in the
 [API reference](/api-reference#night-audit-end-of-day-checklist-audit-pack).
+
+## Check-in while the audit is overdue
+
+![The last check-in step saying the night audit for an earlier date has not run, and that you approve this check-in as a supervisor](/img/night-audit/check-in-blocked.png)
+
+Once the audit time (**Run at** plus **Wait after that time**) has passed
+and the last business day is still open, Kamra stops check-in. The same
+happens when the business date is two or more days behind. Between
+midnight and the audit time the open day is yesterday by design, so
+check-in works as normal then.
+
+- The check-in screen shows **The night audit for … has not run** on the
+  last step. Close the day in **Finance → End of Day** and check in.
+- If the guest can't wait, a supervisor approves this one check-in: pick
+  them under **Supervisor** and they type their own PIN. A Hotel Admin or
+  Finance user checking in approves it themselves. Every approval is
+  logged.
+- Walk-ins are never blocked, and automatic check-in waits for the audit.
+- Turn **Settings → Front Desk → Automatic night audit → Block check-in
+  while the night audit is overdue** off to never block.

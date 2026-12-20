@@ -17,15 +17,18 @@ Card kinds, each with its own install model - never conflated:
 
 import frappe
 
-from kamra.authz import require_roles
+from kamra.authz import require_perm
 
 DOCS_COUNTRY_PACK = "https://kamrapms.com/docs/write-a-country-pack"
+DOCS_SUBMIT_APP = "https://kamrapms.com/docs/submit-an-app"
+APP_SUBMISSIONS = ("https://github.com/Kamra-PMS/kamra-pms/issues"
+                   "?q=label%3Aapp-submission")
 COUNTRY_PACK_ISSUES = ("https://github.com/Kamra-PMS/kamra-pms/issues"
                        "?q=is%3Aopen+label%3Acountry-pack")
 
 
 @frappe.whitelist()
-@require_roles("Hotel Admin", "System Manager")
+@require_perm("Property", "configure")
 def registry(property: str):
 	"""Everything on offer, grouped, with this property's live status."""
 	ai = frappe.db.get_value(
@@ -167,6 +170,10 @@ def registry(property: str):
 				        "SST 8% rooms / 6% F&B, SST registration no., "
 				        "Ringgit. Tourism Tax as folio line.",
 				        detail="Included"),
+				_module("Philippines",
+				        "12% VAT on rooms and hotel F&B, TIN on the invoice, "
+				        "peso. GCash and Maya book as card.",
+				        detail="Included"),
 				_module("United Arab Emirates",
 				        "5% VAT, TRN tax invoices, Dirham. Municipality "
 				        "fee & Tourism Dirham as folio lines.",
@@ -183,12 +190,33 @@ def registry(property: str):
 				        "15% IVA, Córdoba, hotel invoice wording in "
 				        "Spanish and English. INTUR levy as a folio line.",
 				        detail="Included"),
+				_module("Germany",
+				        "7% MwSt on lodging / 19% on F&B and services, "
+				        "USt-IdNr., Euro. City tax as a folio line. "
+				        "Community-requested.",
+				        detail="Included"),
+				_module("China",
+				        "Alipay and WeChat Pay at the desk and POS, Yuan.",
+				        detail="Included"),
 				_link("Your country",
 				      "Not listed yet? A country pack is one Python file. "
 				      "Follow the guide, or pick up an open country pack "
 				      "issue.",
 				      [("Country pack guide", DOCS_COUNTRY_PACK),
 				       ("Open country pack issues", COUNTRY_PACK_ISSUES)]),
+			],
+		},
+		{
+			"category": "Build for Kamra",
+			"blurb": "Apps and integrations from other makers, reviewed "
+			         "before they are listed.",
+			"cards": [
+				_link("Your app",
+				      "Built an app that connects to Kamra? Submit it: we "
+				      "review its scopes and how it handles hotel data, "
+				      "then list it here.",
+				      [("Submit an app", DOCS_SUBMIT_APP),
+				       ("App submissions", APP_SUBMISSIONS)]),
 			],
 		},
 		{
@@ -237,7 +265,7 @@ def _bench(name, blurb, command, status="planned"):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", "System Manager")
+@require_perm("Property", "configure")
 def connect_heykoala(property: str, channel: str, phone_number: str):
 	"""Wire a HeyKoala Voice/WhatsApp channel to this property. Creates (or
 	revives) the Channel Provider Connection, mints an inbound webhook secret,
@@ -284,7 +312,7 @@ def connect_heykoala(property: str, channel: str, phone_number: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", "System Manager")
+@require_perm("Channel Manager Connection", "configure")
 def disconnect_channel(connection: str):
 	"""Switch off a Channel Provider Connection. Kamra Enterprise drives guest
 	AI channels now; kept unchanged as a public API contract."""
@@ -294,7 +322,7 @@ def disconnect_channel(connection: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", "System Manager")
+@require_perm("Property", "configure")
 def enterprise_enquiry(property: str, item: str, note: str = "",
                        contact: str = ""):
 	"""Register interest in Kamra Enterprise or a custom integration. The

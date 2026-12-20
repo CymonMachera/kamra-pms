@@ -29,8 +29,8 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, flt, getdate, now_datetime, nowdate
 
-from kamra.authz import require_roles
-from kamra.ledger import DUE_BUCKETS, _due_bucket
+from kamra.authz import require_perm
+from kamra.ledger import DUE_BUCKETS, _due_bucket, calc_digits, cent_tol
 
 EXPENSE_CATEGORIES = (
 	"Food & Beverage Supplies", "Linen & Laundry", "Housekeeping Supplies",
@@ -82,7 +82,7 @@ def _bill_row(b) -> dict:
 # ── vendors ─────────────────────────────────────────────────────────────────
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin", "Kamra Agent")
+@require_perm("Vendor Bill", "view_payables")
 def vendors(property: str, include_disabled: int = 0):
 	"""Every vendor at the property with what the hotel still owes them,
 	aged by due date - the payables list."""
@@ -104,7 +104,7 @@ def vendors(property: str, include_disabled: int = 0):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin", scope={"vendor": "Vendor"})
+@require_perm("Vendor", "manage_vendors", scope={"vendor": "Vendor"})
 def save_vendor(property: str, vendor_name: str, expense_category: str | None = None,
                 payment_terms_days: int = 30, tax_id: str | None = None,
                 contact_name: str | None = None, phone: str | None = None,
@@ -148,7 +148,7 @@ def save_vendor(property: str, vendor_name: str, expense_category: str | None = 
 # ── bills ───────────────────────────────────────────────────────────────────
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin", "Kamra Agent")
+@require_perm("Vendor Bill", "enter_bills")
 def create_vendor_bill(property: str, vendor: str, bill_date: str, amount: float,
                        tax_rate: float = 0, expense_category: str | None = None,
                        bill_number: str | None = None, due_date: str | None = None,
@@ -161,7 +161,7 @@ def create_vendor_bill(property: str, vendor: str, bill_date: str, amount: float
 	if v.disabled:
 		frappe.throw(_("{0} is disabled. Turn it back on to enter a bill.").format(
 			v.vendor_name))
-	amount, rate = flt(amount, 2), flt(tax_rate)
+	amount, rate = flt(amount, calc_digits(property)), flt(tax_rate)
 	if amount <= 0:
 		frappe.throw(_("The amount must be more than zero."))
 	if not 0 <= rate <= 100:
@@ -187,9 +187,16 @@ def create_vendor_bill(property: str, vendor: str, bill_date: str, amount: float
 		"amount": amount, "tax_rate": rate,
 		"status": "Awaiting Approval", "entered_by": frappe.session.user,
 	}).insert(ignore_permissions=True)
+	from kamra.localization import amount_text
 	from kamra.savings import log_action
 	log_action("vendor_bill_entered", "Vendor Bill", doc.name, property,
-	           rationale=f"{v.vendor_name} {number or ''} {doc.total:,.2f} due {due}")
+	           rationale=f"{v.vendor_name} {number or ''} {amount_text(property, doc.total)} due {due}")
+	from kamra.approval_hook import handler, tell
+	app = handler(property, "vendor_bill")
+	if app:
+		tell("approval.requested", app, property, "vendor_bill", doc.name, {
+			"vendor": v.vendor_name, "bill_number": number, "amount": float(doc.total or 0),
+			"bill_date": str(bd), "due_date": str(due), "requested_by": frappe.session.user})
 	return _bill_row(doc)
 
 
@@ -201,24 +208,34 @@ def _open_bill(bill: str):
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Hotel Admin", scope=BILL)
+@require_perm("Vendor Bill", "approve_bills", scope=BILL)
 def approve_vendor_bill(bill: str):
 	"""Approve a bill so it can be paid."""
 	doc = _open_bill(bill)
 	if doc.status != "Awaiting Approval":
 		frappe.throw(_("Bill {0} is already approved.").format(doc.name))
+	from kamra.approval_hook import handler, is_app, refuse, tell
+	app = handler(doc.property, "vendor_bill")
+	if app and not is_app(app):
+		refuse(app)
 	doc.status = "Approved"
 	doc.approved_by = frappe.session.user
 	doc.approved_on = now_datetime()
 	doc.save(ignore_permissions=True)
+	from kamra.localization import amount_text
 	from kamra.savings import log_action
 	log_action("vendor_bill_approved", "Vendor Bill", doc.name, doc.property,
-	           rationale=f"{doc.vendor_name} {doc.total:,.2f}")
+	           rationale=f"{doc.vendor_name} {amount_text(doc.property, doc.total)}")
+	from kamra.erpnext_bridge import after_vendor_bill_change
+	after_vendor_bill_change(doc.name)
+	if app:
+		tell("approval.decided", app, doc.property, "vendor_bill", doc.name,
+		     {"status": "Approved", "decided_by": app.user})
 	return _bill_row(doc)
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin", scope=BILL)
+@require_perm("Vendor Bill", "pay_bills", scope=BILL)
 def pay_vendor_bill(bill: str, amount: float, mode: str = "Bank Transfer",
                     reference: str | None = None, payment_date: str | None = None):
 	"""Record a payment against an approved bill: all of it or part. It
@@ -227,12 +244,14 @@ def pay_vendor_bill(bill: str, amount: float, mode: str = "Bank Transfer",
 	doc = _open_bill(bill)
 	if doc.status == "Awaiting Approval":
 		frappe.throw(_("Approve bill {0} before paying it.").format(doc.name))
-	amount = flt(amount, 2)
+	d = calc_digits(doc.property)
+	amount = flt(amount, d)
 	if amount <= 0:
 		frappe.throw(_("The amount must be more than zero."))
-	if amount > flt(doc.outstanding) + 0.005:
+	if amount > flt(doc.outstanding) + cent_tol(0.005, d):
+		from kamra.localization import amount_text
 		frappe.throw(_("Bill {0} only has {1} left to pay.").format(
-			doc.name, f"{flt(doc.outstanding):,.2f}"))
+			doc.name, amount_text(doc.property, doc.outstanding)))
 	paid_on = getdate(payment_date or nowdate())
 	if paid_on > getdate(nowdate()) or paid_on < getdate(doc.bill_date):
 		frappe.throw(_("The payment date must be between the bill date and today."))
@@ -245,14 +264,17 @@ def pay_vendor_bill(bill: str, amount: float, mode: str = "Bank Transfer",
 		"paid_by": frappe.session.user,
 	})
 	doc.save(ignore_permissions=True)
+	from kamra.localization import amount_text
 	from kamra.savings import log_action
 	log_action("vendor_bill_paid", "Vendor Bill", doc.name, doc.property,
-	           rationale=f"{doc.vendor_name} paid {amount:,.2f} by {mode}")
+	           rationale=f"{doc.vendor_name} paid {amount_text(doc.property, amount)} by {mode}")
+	from kamra.erpnext_bridge import after_vendor_bill_change
+	after_vendor_bill_change(doc.name)
 	return _bill_row(doc)
 
 
 @frappe.whitelist(methods=["POST"])
-@require_roles("Finance", "Hotel Admin", scope=BILL)
+@require_perm("Vendor Bill", "pay_bills", scope=BILL)
 def cancel_vendor_bill(bill: str, reason: str):
 	"""Cancel a bill entered by mistake. A bill with payments on it can't
 	be cancelled."""
@@ -272,7 +294,7 @@ def cancel_vendor_bill(bill: str, reason: str):
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin", "Kamra Agent", scope=BILL)
+@require_perm("Vendor Bill", "view_payables", scope=BILL)
 def vendor_bill(bill: str):
 	"""One bill with its payments."""
 	doc = frappe.get_doc("Vendor Bill", bill)
@@ -286,7 +308,7 @@ def vendor_bill(bill: str):
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin", "Kamra Agent", scope={"vendor": "Vendor"})
+@require_perm("Vendor Bill", "view_payables", scope={"vendor": "Vendor"})
 def vendor_bills(property: str, status: str = "open", vendor: str | None = None,
                  limit: int = 500):
 	"""Bills at the property, most urgent first. `status` is "open"
@@ -310,7 +332,7 @@ def vendor_bills(property: str, status: str = "open", vendor: str | None = None,
 
 
 @frappe.whitelist()
-@require_roles("Finance", "Hotel Admin", "Kamra Agent")
+@require_perm("Vendor Bill", "view_payables")
 def payables_aging(property: str):
 	"""What the hotel owes each vendor, aged by due date: not_due, d1_30,
 	d31_60, d61_90, d90p and their sum `overdue`, plus totals."""
@@ -320,6 +342,7 @@ def payables_aging(property: str):
 		fields=["vendor", "vendor_name", "due_date", "outstanding"],
 		limit_page_length=0)
 	today = getdate(nowdate())
+	d = calc_digits(property)
 	by_vendor: dict[str, dict] = {}
 	for r in rows:
 		v = by_vendor.setdefault(r.vendor, {
@@ -330,11 +353,11 @@ def payables_aging(property: str):
 	out = []
 	for v in by_vendor.values():
 		for k in DUE_BUCKETS:
-			v[k] = round(v[k], 2)
-		v["overdue"] = round(sum(v[k] for k in DUE_BUCKETS[1:]), 2)
-		v["balance"] = round(v["overdue"] + v["not_due"], 2)
+			v[k] = round(v[k], d)
+		v["overdue"] = round(sum(v[k] for k in DUE_BUCKETS[1:]), d)
+		v["balance"] = round(v["overdue"] + v["not_due"], d)
 		out.append(v)
 	out.sort(key=lambda v: (-v["overdue"], -v["balance"], v["vendor_name"] or ""))
-	totals = {k: round(sum(v[k] for v in out), 2)
+	totals = {k: round(sum(v[k] for v in out), d)
 	          for k in DUE_BUCKETS + ("overdue", "balance")}
 	return {"vendors": out, "totals": totals}

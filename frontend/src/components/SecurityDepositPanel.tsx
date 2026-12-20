@@ -29,6 +29,8 @@ export interface SecurityDepositState {
   due: number
   reason: string | null
   folio: string | null
+  /** the bills the held money is on; not own = moved off the guest's bills */
+  held_on?: { folio: string; folio_type: string; amount: number; own: boolean }[]
   folio_credit: number
   history: { kind: "Collected" | "Withheld" | "Refunded"; date: string; amount: number; mode?: string; note?: string }[]
   can_collect: boolean
@@ -41,7 +43,14 @@ export interface SecurityDepositState {
 type Mode = "collect" | "waive" | "withhold" | "refund"
 
 const ADMIN = ["System Manager", "Administrator"]
-// mirrors the server's gates (the server decides; this only hides buttons)
+// the server's gates (it decides; this only hides buttons): the permission
+// each endpoint checks, with the old role lists as the fallback
+const PERMS: Record<Mode, [string, string]> = {
+  collect: ["Folio", "bill"],
+  waive: ["Reservation", "handle_stays"],
+  withhold: ["Security Deposit", "refund_deposit"],
+  refund: ["Security Deposit", "refund_deposit"],
+}
 const GATES: Record<Mode, string[]> = {
   collect: ["Front Desk", "Finance", "Hotel Admin", ...ADMIN],
   waive: ["Front Desk", "Hotel Admin", ...ADMIN],
@@ -75,7 +84,7 @@ export default function SecurityDepositPanel(props: {
 }) {
   const { t } = useT()
   const loc = useLocale()
-  const { roles } = useAuth()
+  const { allowed: may } = useAuth()
   const { ensureUnlocked, status: pinStatus } = useCashierAuth()
   const d = props.deposit
   const [mode, setMode] = useState<Mode | null>(null)
@@ -87,7 +96,8 @@ export default function SecurityDepositPanel(props: {
   // one key per Collect press; reused on retry (#550)
   const [collectKey, setCollectKey] = useState(newIdempotencyKey)
 
-  const allowed = (m: Mode) => GATES[m].some((r) => roles.includes(r))
+  const allowed = (m: Mode) => may(PERMS[m][0], PERMS[m][1], GATES[m])
+  const away = (d.held_on ?? []).filter((h) => !h.own)
   const nothingYet = d.status === "None" && d.history.length === 0
   if (nothingYet && !props.canStart) return null
 
@@ -204,7 +214,9 @@ export default function SecurityDepositPanel(props: {
           ? t("Refundable damage deposit - held for the guest, not revenue. Refunded or withheld at check-out.")
           : d.status === "Waived" && d.reason
             ? t("Waived: {reason}", { reason: d.reason })
-            : t("Held on the guest folio as a liability - not revenue.")}
+            : away.length
+              ? away.map((h) => t("{amt} of it is held on bill {folio}.", { amt: fmt(h.amount), folio: h.folio })).join(" ")
+              : t("Held on the guest folio as a liability - not revenue.")}
       </p>
 
       {d.history.length > 0 && (

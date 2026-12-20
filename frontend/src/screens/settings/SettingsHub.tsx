@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { Link, Navigate, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
+  Activity,
   BarChart3,
   BedDouble,
   Bot,
@@ -13,8 +14,10 @@ import {
   FileCheck2,
   Globe,
   Landmark,
+  Languages,
   LayoutGrid,
   ListTodo,
+  Mail,
   Palette,
   ScrollText,
   Search,
@@ -49,8 +52,12 @@ import {
   TIMEZONES,
   ZatcaCard,
 } from "./cards"
+import { EmailInboxPage } from "./EmailInboxPage"
+import { LanguagesPage } from "./LanguagesPage"
 import { McpAccessPage } from "./McpAccessPage"
 import { ModulePage, Switch, type OptionSources } from "./ModulePage"
+import { UsageReportingPage } from "./UsageReportingPage"
+import { RolesPage } from "./RolesPage"
 import { WebhooksPage } from "./WebhooksPage"
 
 
@@ -76,15 +83,21 @@ interface CustomPage {
   id: string
   title: string
   description: string
-  group: "access" | "integrations" | "personal"
+  group: "organisation" | "access" | "integrations" | "personal"
   icon: LucideIcon
   keywords: string
 }
 
 const CUSTOM_PAGES: CustomPage[] = [
+  { id: "languages", title: "Languages", group: "organisation", icon: Languages,
+    description: "Which languages sign-in, the staff app and guest pages offer.",
+    keywords: "language idioma español arabic portuguese rtl enable disable locale translation" },
   { id: "staff", title: "Staff & access", group: "access", icon: Users,
     description: "Who can sign in, what each person can do and which properties they reach.",
     keywords: "users people invite roles permissions deactivate cashier pin reset team employees matrix rights" },
+  { id: "roles", title: "Roles & permissions", group: "access", icon: ShieldCheck,
+    description: "What each role may do, and your own roles.",
+    keywords: "role permission rbac rights matrix concierge custom role approve void who can agent ai" },
   { id: "modules", title: "Modules", group: "access", icon: ToggleRight,
     description: "Switch off the parts of Kamra this property doesn't run.",
     keywords: "apps enable disable switch off restaurant banquets events housekeeping" },
@@ -97,6 +110,9 @@ const CUSTOM_PAGES: CustomPage[] = [
   { id: "claude", title: "AI access (MCP)", group: "access", icon: LayoutGrid,
     description: "Who may connect Claude or another AI client, what it may do here, and the live connections.",
     keywords: "mcp claude chatgpt n8n desktop connector oauth agent ai access read manage permissions roles block tools disconnect" },
+  { id: "email", title: "Email inbox", group: "integrations", icon: Mail,
+    description: "Connect the hotel's mailbox so guest emails land in the Guest inbox, linked to the guest and their stay.",
+    keywords: "email mailbox imap smtp gmail outlook reservations inbox guest reply chatwoot" },
   { id: "webhooks", title: "Webhooks", group: "integrations", icon: Webhook,
     description: "Send bookings, check-ins, folio postings and the night audit to another system as signed events.",
     keywords: "webhook integration events api door lock pos crm data warehouse signature delivery log resend" },
@@ -106,6 +122,9 @@ const CUSTOM_PAGES: CustomPage[] = [
   { id: "zatca", title: "ZATCA e-invoicing", group: "integrations", icon: FileCheck2,
     description: "Saudi Arabia (FATOORA): seller details for every invoice XML.",
     keywords: "saudi vat fatoora e-invoice qr xml" },
+  { id: "usage", title: "Usage reporting", group: "organisation", icon: Activity,
+    description: "The anonymous daily heartbeat to kamrapms.com, and an optional property registration.",
+    keywords: "telemetry heartbeat analytics privacy anonymous usage statistics register showcase opt out do not track" },
   { id: "appearance", title: "Appearance", group: "personal", icon: Palette,
     description: "Theme and language for this browser.",
     keywords: "dark mode theme language arabic rtl spanish español idioma es" },
@@ -513,8 +532,7 @@ function CustomPageBody({
     case "staff":
       return <StaffPage />
     case "roles":
-      // Roles are fixed in code; assignment lives on Staff & access.
-      return <Navigate to="/settings/staff" replace />
+      return <RolesPage />
     case "modules":
       return <ModulesPage modules={schema.modules} canToggle={schema.is_admin} onChanged={onModulesChanged} />
     case "payments":
@@ -528,12 +546,18 @@ function CustomPageBody({
           <AgentAccessCard />
         </div>
       )
+    case "email":
+      return <EmailInboxPage property={property} />
     case "webhooks":
       return <WebhooksPage property={property} />
+    case "usage":
+      return <UsageReportingPage />
     case "verify":
       return <KamraVerifyCard />
     case "zatca":
       return <ZatcaCard property={property} />
+    case "languages":
+      return <LanguagesPage />
     case "appearance":
       return <AppearanceCard />
     default:

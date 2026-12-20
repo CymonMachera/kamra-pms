@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react"
 import { clampGuests, maxCapacity } from "../lib/occupancy"
+import { CountInput } from "../components/CountInput"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom"
 import {
   ArrowLeft,
@@ -11,12 +12,13 @@ import {
   Users,
 } from "lucide-react"
 import { callGuest } from "../lib/api"
+import TrackingConsent from "../components/TrackingConsent"
 import { serverError } from "../lib/resource"
 import { accentVars } from "../lib/accents"
 import { Badge } from "../components/ui/badge"
 import { Button } from "../components/ui/button"
 import { Sheet } from "../components/ui/sheet"
-import { cur, moneyLocale, adoptUiLocale } from "../lib/money"
+import { cur, adoptUiLocale, fmtAmount } from "../lib/money"
 import { formatPhoneDisplay, formatPhoneTel } from "../lib/phone"
 import { petChargeBasis } from "../lib/pets"
 import { useT, t as translate } from "../lib/i18n"
@@ -30,7 +32,7 @@ import ChildAges, {
 
 
 const inr = (n: number) =>
-  n.toLocaleString(moneyLocale(), { maximumFractionDigits: 0 })
+  fmtAmount(n)
 
 interface Resolved {
   kind: "listing" | "site" | "property"
@@ -48,12 +50,15 @@ interface Showcase {
     name: string
     property_name: string
     description: string | null
+    permit_id?: string | null
     logo_url: string | null
     hero_image: string | null
     brand_accent: string | null
     payment_mode: string
     cleaning_fee: number
     pets_allowed?: number
+    ga4_measurement_id?: string | null
+    meta_pixel_id?: string | null
     pet_charge?: number
     pet_charge_basis?: string
     security_deposit_amount: number
@@ -80,6 +85,7 @@ interface Showcase {
     base_price: number
     adults_capacity: number
     children_capacity: number
+    max_total_occupants?: number
     bed_type: string | null
     room_view: string | null
     amenities: string[]
@@ -499,7 +505,7 @@ export default function PublicListing() {
               {!isSite && primary && (
                 <p className="mt-2 inline-flex items-center gap-1.5 text-sm text-zinc-600">
                   <Users className="size-4" aria-hidden />
-                  {t("Up to {n} guests", { n: primary.adults_capacity })}
+                  {t("Up to {n} guests", { n: primary.max_total_occupants || primary.adults_capacity })}
                   {primary.bed_type ? ` · ${t("{type} bed", { type: primary.bed_type })}` : ""}
                   {primary.room_view ? ` · ${primary.room_view}` : ""}
                 </p>
@@ -515,6 +521,9 @@ export default function PublicListing() {
               <p className="text-[15px] leading-relaxed text-zinc-600">
                 {isSite ? p.description : primary?.description}
               </p>
+            )}
+            {p.permit_id && (
+              <p className="text-xs text-zinc-500">{t("Permit / registration ID")}: {p.permit_id}</p>
             )}
 
             {!isSite && primary && primary.amenities.length > 0 && (
@@ -561,7 +570,7 @@ export default function PublicListing() {
                               {rt.room_type_name}
                             </h3>
                             <p className="mt-1 text-sm text-zinc-500">
-                              {t("Up to {n} guests", { n: rt.adults_capacity })} · {t("From {amount} per night", { amount: `${cur()}${inr(rt.base_price)}` })}
+                              {t("Up to {n} guests", { n: rt.max_total_occupants || rt.adults_capacity })} · {t("From {amount} per night", { amount: `${cur()}${inr(rt.base_price)}` })}
                             </p>
                             {rt.description && (
                               <p className="mt-2 line-clamp-2 text-sm text-zinc-600">
@@ -722,18 +731,12 @@ export default function PublicListing() {
                   <span className="mb-1 block text-sm font-medium text-zinc-600">
                     {t("Adults")}
                   </span>
-                  <input
-                    type="number"
+                  <CountInput
                     min={1}
-                    max={maxAdults || undefined}
-                    className={inputCls}
+                    max={maxAdults}
+                    inputClassName={inputCls}
                     value={search.adults}
-                    onChange={(e) =>
-                      setSearch({
-                        ...search,
-                        adults: clampGuests(Number(e.target.value), 1, maxAdults),
-                      })
-                    }
+                    onChange={(n) => setSearch({ ...search, adults: n })}
                   />
                   {atAdultCap && (
                     <span className="mt-1 block text-xs text-rose-600">
@@ -745,18 +748,12 @@ export default function PublicListing() {
                   <span className="mb-1 block text-sm font-medium text-zinc-600">
                     {t("Children")}
                   </span>
-                  <input
-                    type="number"
+                  <CountInput
                     min={0}
-                    max={maxChildren || undefined}
-                    className={inputCls}
+                    max={maxChildren}
+                    inputClassName={inputCls}
                     value={search.children}
-                    onChange={(e) =>
-                      setSearch({
-                        ...search,
-                        children: clampGuests(Number(e.target.value), 0, maxChildren),
-                      })
-                    }
+                    onChange={(n) => setSearch({ ...search, children: n })}
                   />
                   {atChildCap && (
                     <span className="mt-1 block text-xs text-rose-600">
@@ -937,6 +934,8 @@ export default function PublicListing() {
           )}
         </Sheet>
       )}
+      <TrackingConsent key={resolved.property} property={resolved.property}
+        ga4={p.ga4_measurement_id} pixel={p.meta_pixel_id} />
     </div>
   )
 }

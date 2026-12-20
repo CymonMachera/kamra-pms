@@ -85,8 +85,43 @@ assert.equal(api.t("Phone"), "الهاتف")
 language = "pt"
 assert.equal(api.t("Phone"), "Telefone")
 assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 noites")
+language = "id"
+assert.equal(api.t("Phone"), "Telepon")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 malam")
+language = "de"
+assert.equal(api.t("Phone"), "Telefon")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 Nächte")
+language = "fil"
+assert.equal(api.t("Phone"), "Telepono")
+assert.equal(api.t("Today"), "Ngayon")
+assert.equal(api.tn(1, "{n} child", "{n} children"), "1 bata")
+assert.equal(api.tn(2, "{n} child", "{n} children"), "2 bata")
+language = "vi"
+assert.equal(api.t("Phone"), "Số điện thoại")
+assert.equal(api.t("Today"), "Hôm nay")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 đêm")
+language = "sw"
+assert.equal(api.t("Phone"), "Simu")
+assert.equal(api.t("Today"), "Leo")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "usiku 2")
+language = "hi"
+assert.equal(api.t("Phone"), "फ़ोन")
+assert.equal(api.t("Today"), "आज")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 रातें")
+language = "ta"
+assert.equal(api.t("Phone"), "தொலைபேசி")
+assert.equal(api.t("Today"), "இன்று")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 இரவுகள்")
+language = "kn"
+assert.equal(api.t("Phone"), "ಫೋನ್")
+assert.equal(api.t("Today"), "ಇಂದು")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 ರಾತ್ರಿಗಳು")
+language = "th"
+assert.equal(api.t("Phone"), "โทรศัพท์")
+assert.equal(api.t("Today"), "วันนี้")
+assert.equal(api.tn(2, "{n} night", "{n} nights"), "2 คืน")
 language = "unknown"
 assert.equal(api.t("Phone"), "Phone")
 const app = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8")
 assert.ok(!/(?:translate|translateUI|t)\(this\.state\.error\.message\)/.test(app), "Keep raw ErrorBoundary diagnostics intact")
-console.log("i18n checks passed: dictionaries, placeholders, duplicate calls, English/Spanish/Arabic/Portuguese and fallback behavior")
+console.log("i18n checks passed: dictionaries, placeholders, duplicate calls, English/Spanish/Arabic/Portuguese/Indonesian/German/Filipino/Vietnamese/Swahili/Hindi/Tamil/Kannada/Thai and fallback behavior")

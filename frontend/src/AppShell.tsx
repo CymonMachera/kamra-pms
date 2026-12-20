@@ -5,6 +5,7 @@ import {
   IndianRupee,
   KeyRound,
   LayoutGrid,
+  LockKeyhole,
   LogOut,
   Menu,
   Moon,
@@ -25,6 +26,7 @@ import {
   appForPath,
   roleCanOpen,
   useConnectedApps,
+  itemVisible,
   visibleApps,
   type AppDef,
   type AppNavItem,
@@ -42,8 +44,8 @@ import { asset } from "./lib/asset"
 import { useAuth } from "./lib/auth"
 import { subscribeRealtime } from "./lib/realtime"
 import { getTheme, setTheme } from "./lib/theme"
-import { LANGS, setLang } from "./lib/dir"
-import { useT } from "./lib/i18n"
+import { setLang } from "./lib/dir"
+import { useOfferedLanguages, useT } from "./lib/i18n"
 import { loadLocale } from "./lib/money"
 import { cn } from "./lib/utils"
 import { useKiosk } from "./lib/kiosk"
@@ -51,6 +53,8 @@ import { getSiteInfo, versionLabel } from "./lib/siteInfo"
 import AlertSettings from "./components/AlertSettings"
 import NotificationHost from "./components/NotificationHost"
 import NotificationBell from "./components/NotificationBell"
+import CashierPinDialog from "./components/CashierPinDialog"
+import { useCashierAuth } from "./lib/cashierAuth"
 
 
 // On-demand UI kept out of the entry chunk: the booking dialog opens on
@@ -76,6 +80,10 @@ export interface BookingInitial {
   adults?: number
   children?: number
   walkIn?: boolean
+  /** nights asked for (an enquiry being booked) */
+  nights?: number
+  /** booking this Room Enquiry: linked to the booking once it is saved */
+  enquiry?: string
 }
 
 export interface ShellContext {
@@ -87,7 +95,7 @@ export interface ShellContext {
   modules?: string[]
 }
 
-// mirrors @require_roles on kamra.api.create_booking / walk_in (admins always pass)
+// fallback for Reservation: Handle Stays (kamra.api.create_booking / walk_in)
 const BOOKING_ROLES = [
   "Front Desk",
   "Kamra Agent",
@@ -127,6 +135,8 @@ function AccountMenu({
   const { t } = useT()
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
+  const { status: pinStatus, refresh: refreshPinStatus } = useCashierAuth()
+  const [settingPin, setSettingPin] = useState(false)
   const [dark, setDark] = useState(() =>
     document.documentElement.classList.contains("dark"),
   )
@@ -230,6 +240,20 @@ function AccountMenu({
             <KeyRound className="size-4 shrink-0 text-zinc-500" aria-hidden />
             {t("Change password")}
           </button>
+          {pinStatus?.approves && (
+            <button
+              type="button"
+              role="menuitem"
+              className={itemCls}
+              onClick={() => {
+                setOpen(false)
+                setSettingPin(true)
+              }}
+            >
+              <LockKeyhole className="size-4 shrink-0 text-zinc-500" aria-hidden />
+              {t("Set my cashier PIN")}
+            </button>
+          )}
           <div className="my-1 border-t border-zinc-100" />
           <button
             type="button"
@@ -245,6 +269,10 @@ function AccountMenu({
           </button>
         </div>
       )}
+      {settingPin && (
+        <CashierPinDialog onClose={() => setSettingPin(false)}
+          onSaved={() => { setSettingPin(false); void refreshPinStatus() }} />
+      )}
     </div>
   )
 }
@@ -252,6 +280,7 @@ function AccountMenu({
 /** Language beside the account menu: switches every screen at once. */
 function LanguageToggle() {
   const { t, lang } = useT()
+  const langs = useOfferedLanguages()
   return (
     <label
       title={t("Language")}
@@ -264,7 +293,7 @@ function LanguageToggle() {
         onChange={(e) => setLang(e.target.value)}
         className="max-w-[6rem] cursor-pointer bg-transparent text-xs outline-none"
       >
-        {LANGS.map((l) => (
+        {langs.map((l) => (
           <option key={l.code} value={l.code}>
             {l.nativeLabel}
           </option>
@@ -378,7 +407,7 @@ function AppSwitcher({ apps, current }: { apps: AppDef[]; current: AppDef }) {
 }
 
 export default function AppShell() {
-  const { user, roles, signOut } = useAuth()
+  const { user, roles, can, allowed, signOut } = useAuth()
   const { t } = useT()
   const location = useLocation()
   const navigate = useNavigate()
@@ -454,8 +483,15 @@ export default function AppShell() {
   }, [property])
 
   function switchProperty(name: string) {
+    if (name === "__all__") {
+      navigate("/all-properties")
+      return
+    }
     setCurrentProperty(name)
     setProperty(name)
+    if (location.pathname === "/all-properties") {
+      navigate("/")
+    }
   }
   // a screen can switch the property too (the owner view on a phone)
   useEffect(() => {
@@ -478,7 +514,7 @@ export default function AppShell() {
     return () => window.removeEventListener("kamra:modules-changed", load)
   }, [property])
 
-  const apps = visibleApps(roles, modules)
+  const apps = visibleApps(roles, modules, can)
   // the app the desk was last in, kept across reloads of a shared page
   const lastApp = useRef<string | undefined>(
     (() => {
@@ -506,10 +542,10 @@ export default function AppShell() {
   }, [currentApp])
   const floor = location.pathname === "/pos" || location.pathname === "/kitchen"
   const { on: kiosk } = useKiosk()
-  const canBook = BOOKING_ROLES.some((r) => roles.includes(r))
+  const canBook = allowed("Reservation", "handle_stays", BOOKING_ROLES)
 
   const items = (currentApp?.items ?? []).filter(
-    (item) => !item.roles || item.roles.some((r) => roles.includes(r)),
+    (item) => itemVisible(item, roles, can),
   )
 
   const renderItem = (item: AppNavItem) =>
@@ -669,10 +705,10 @@ export default function AppShell() {
         </div>
       )}
       {!kiosk && !demoMode && <UpdateNag />}
-      {!kiosk && !demoMode && <SetupNag />}
+      {!kiosk && !demoMode && properties.some((p) => p.name === property) && <SetupNag />}
       <div className="flex min-h-0 flex-1">
       {!kiosk && (
-      <aside className="hidden w-56 shrink-0 flex-col border-r border-zinc-200 bg-white px-3 py-5 sm:sticky sm:top-0 sm:flex sm:h-screen sm:overflow-y-auto sm:overscroll-contain">
+      <aside className="hidden w-56 shrink-0 flex-col border-r border-zinc-200 bg-white px-3 py-5 sm:sticky sm:top-0 sm:flex sm:h-screen sm:overflow-y-auto sm:overscroll-contain print:hidden">
         <div className="mb-5">{navBrand}</div>
         {navAppLabel}
         <nav className="space-y-0.5">{navGroups}</nav>
@@ -709,7 +745,7 @@ export default function AppShell() {
 
       <div className="flex min-w-0 flex-1 flex-col">
         {!kiosk && (
-        <header className="sticky top-0 z-40 flex min-w-0 items-center gap-2 border-b border-zinc-200 bg-white/90 px-4 py-2.5 backdrop-blur">
+        <header className="sticky top-0 z-40 flex min-w-0 items-center gap-2 border-b border-zinc-200 bg-white/90 px-4 py-2.5 backdrop-blur print:hidden">
           <button
             type="button"
             className="grid size-8 shrink-0 place-items-center rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 sm:hidden"
@@ -724,10 +760,13 @@ export default function AppShell() {
           {properties.length > 1 ? (
             <select
               className="min-w-0 max-w-[40vw] truncate rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-sm font-medium focus:outline-2 focus:outline-brand-600 lg:max-w-xs"
-              value={property}
+              value={location.pathname === "/all-properties" ? "__all__" : property}
               onChange={(e) => switchProperty(e.target.value)}
               aria-label={t("Property")}
             >
+              {allowed("Unit Owner", "read", ["Hotel Admin", "System Manager", "Administrator"]) && (
+                <option value="__all__">{t("All properties")}</option>
+              )}
               {properties.map((p) => (
                 <option key={p.name} value={p.name}>
                   {p.property_name}

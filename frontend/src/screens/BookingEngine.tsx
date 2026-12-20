@@ -4,13 +4,13 @@ import { Globe, Plus, Trash2, Eye } from "lucide-react"
 
 import { getCurrentProperty, frappeFetch } from "../lib/api"
 import ImageField from "../components/ImageField"
+import BookingLinks from "../components/BookingLinks"
 import { PRESETS, accentHex } from "../lib/accents"
 import { serverError, updateResource } from "../lib/resource"
 import { Button } from "../components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "../components/ui/card"
 import { cur } from "../lib/money"
-import { LANGS } from "../lib/dir"
-import { t as translate, useUILanguage } from "../lib/i18n"
+import { useOfferedLanguages, t as translate, useUILanguage } from "../lib/i18n"
 
 type Doc = Record<string, any>
 
@@ -23,6 +23,7 @@ const isVideo = (u: string) =>
 
 export default function BookingEngine() {
   useUILanguage()
+  const offered = useOfferedLanguages()
   const property = getCurrentProperty()
   const { section = "profile" } = useParams()
 
@@ -85,7 +86,11 @@ export default function BookingEngine() {
         page_slug: doc?.page_slug,
         meta_title: doc?.meta_title,
         meta_description: doc?.meta_description,
-        booking_language: doc?.booking_language || "",
+        ga4_measurement_id: doc?.ga4_measurement_id,
+        meta_pixel_id: doc?.meta_pixel_id,
+        booking_language: offered.some((l) => l.code === (doc?.booking_language ?? ""))
+          ? (doc?.booking_language || "")
+          : "",
         house_rules: doc?.house_rules,
         pets_policy: doc?.pets_policy,
         children_policy: doc?.children_policy,
@@ -159,6 +164,7 @@ export default function BookingEngine() {
     { id: "payments", label: "Payments" },
     { id: "faq", label: "FAQ" },
     { id: "seo", label: "SEO" },
+    { id: "links", label: "Booking links" },
   ]
 
   return (
@@ -767,6 +773,8 @@ export default function BookingEngine() {
                 </div>
               )}
 
+              {section === "links" && <BookingLinks property={property} slug={doc.page_slug} />}
+
               {section === "seo" && (
                 <div className="space-y-4">
                   <label className="block">
@@ -794,14 +802,17 @@ export default function BookingEngine() {
                     <span className="mb-1 block text-sm font-medium text-zinc-600">{translate("Booking engine language")}</span>
                     <select
                       className={inputCls}
-                      value={doc.booking_language ?? ""}
+                      value={offered.some((l) => l.code === (doc.booking_language ?? "")) ? (doc.booking_language ?? "") : ""}
                       onChange={(e) => updateField("booking_language", e.target.value)}
                     >
                       <option value="">{translate("Guest's browser language")}</option>
-                      {LANGS.map((l) => (
+                      {offered.map((l) => (
                         <option key={l.code} value={l.code}>{l.nativeLabel}</option>
                       ))}
                     </select>
+                    {doc.booking_language && !offered.some((l) => l.code === doc.booking_language) && (
+                      <span className="mt-1 block text-xs text-amber-700">{translate("This property's booking language is switched off, so guests follow their browser until you pick another.")}</span>
+                    )}
                     <span className="mt-1 block text-xs text-zinc-500">{translate("What guests see first on the booking page and self check-in. They can still switch. Your own screen language does not change.")}</span>
                   </label>
 
@@ -821,6 +832,28 @@ export default function BookingEngine() {
                         onChange={(e) => updateField("page_slug", e.target.value)}
                       />
                       <p className="mt-1 text-xs text-zinc-400">{translate("Used when several properties share one site: guests reach this property at /book?property=your-slug or /stay/your-slug. Room types have their own /stay/listing-slug.")}</p>
+                    </label>
+                  </div>
+
+                  <div className="grid gap-4 border-t border-zinc-200/80 pt-5 sm:grid-cols-2">
+                    <p className="text-xs text-zinc-500 sm:col-span-2">{translate("Visit and booking tracking. Guests are asked to accept before either tracker loads. Leave blank to turn it off.")}</p>
+                    <label className="block">
+                      <span className="mb-1 block text-sm font-medium text-zinc-600">{translate("GA4 measurement ID")}</span>
+                      <input
+                        className={inputCls}
+                        placeholder={translate("e.g. G-XXXXXXXXXX")}
+                        value={doc.ga4_measurement_id ?? ""}
+                        onChange={(e) => updateField("ga4_measurement_id", e.target.value)}
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-sm font-medium text-zinc-600">{translate("Meta Pixel ID")}</span>
+                      <input
+                        className={inputCls}
+                        placeholder={translate("e.g. 123456789012345")}
+                        value={doc.meta_pixel_id ?? ""}
+                        onChange={(e) => updateField("meta_pixel_id", e.target.value)}
+                      />
                     </label>
                   </div>
                 </div>

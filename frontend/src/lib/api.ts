@@ -7,6 +7,8 @@
 // session; guests and the dev server (ignore_csrf) don't need it.
 import { htmlToText } from "./utils"
 import { t as translate } from "./i18n"
+import type { NightPrice } from "./nightPrices"
+import * as offline from "./offline"
 
 function csrfToken(): string | undefined {
   const t = (window as unknown as { csrf_token?: string }).csrf_token
@@ -149,16 +151,50 @@ export function serverError(e: unknown): string {
   return translate("Something unexpected went wrong. Try again - if it keeps happening, let your admin know.")
 }
 
-export async function login(usr: string, pwd: string) {
-  await doFetch("/api/method/login", {
+/** The password was right but two-step sign-in is on: no session yet.
+ *  `firstTime` means the authenticator set-up link was just emailed. */
+export type CodeStep = { tmpId: string; firstTime: boolean; mailFailed: boolean }
+
+/** Signs in, or returns the code step when the site asks for one. */
+export async function login(usr: string, pwd: string): Promise<CodeStep | null> {
+  const res = await doFetch("/api/method/login", {
     method: "POST",
     body: JSON.stringify({ usr, pwd }),
+  })
+  if (res?.verification && res?.tmp_id) {
+    return {
+      tmpId: String(res.tmp_id),
+      firstTime: res.verification.method !== "OTP App" || !res.verification.setup,
+      mailFailed: res.verification.token_delivery === false,
+    }
+  }
+  announceSessionChange()
+  return null
+}
+
+/** Second step: the 6-digit code from the authenticator app. */
+export async function loginWithCode(tmpId: string, otp: string) {
+  await doFetch("/api/method/login", {
+    method: "POST",
+    body: JSON.stringify({ tmp_id: tmpId, otp }),
   })
   announceSessionChange()
 }
 
+/** A signed-out phone must stop ringing (kamra.push). Never blocks sign out. */
+async function stopPhoneAlerts() {
+  const reg = await navigator.serviceWorker?.getRegistration("/kamra")
+  const sub = await reg?.pushManager?.getSubscription()
+  if (!sub) return
+  await call("kamra.push.unsubscribe", { endpoint: sub.endpoint }).catch(() => undefined)
+  await sub.unsubscribe()
+}
+
 export async function logout() {
+  await stopPhoneAlerts().catch(() => undefined)
   await doFetch("/api/method/logout", { method: "POST" })
+  const store = offlineStore()
+  if (store) offline.clearAll(store)
   announceSessionChange()
 }
 
@@ -269,15 +305,69 @@ export function newIdempotencyKey(): string {
     : `k-${Date.now()}-${Math.random().toString(36).slice(2)}`
 }
 
+/** Frappe's own (readable) cookie names the signed-in user: the offline
+ *  copies are kept per user, so a shared desk PC never mixes them. */
+function cookieUser(): string {
+  const m = document.cookie.match(/(?:^|;\s*)user_id=([^;]*)/)
+  return m ? decodeURIComponent(m[1]) : "Guest"
+}
+
+function offlineStore(): offline.Store | null {
+  try {
+    return window.localStorage
+  } catch {
+    return null
+  }
+}
+
 export async function call<T = unknown>(
   method: string,
   params: Record<string, unknown> = {},
 ): Promise<T> {
-  const data = await frappeFetch<{ message: T }>(`/api/method/${method}`, {
-    method: "POST",
-    body: JSON.stringify(params),
+  try {
+    const data = await frappeFetch<{ message: T }>(`/api/method/${method}`, {
+      method: "POST",
+      body: JSON.stringify(params),
+    })
+    const store = offlineStore()
+    if (store) offline.saveRead(store, cookieUser(), method, params, data.message, Date.now())
+    return data.message
+  } catch (e) {
+    // an outage (#228): the last copy of a read-only screen, or a safe
+    // write kept to send when the server is back. Everything else fails.
+    const store = offlineStore()
+    if (!store || !isNetworkError(e)) throw e
+    const kept = offline.loadRead<T>(store, cookieUser(), method, params)
+    if (kept) {
+      window.dispatchEvent(new CustomEvent("kamra:stale", { detail: kept.at }))
+      return kept.data
+    }
+    if (offline.enqueue(store, cookieUser(), method, params, Date.now())) {
+      window.dispatchEvent(new Event("kamra:queue"))
+      return { ok: true, queued: true, ...params } as T
+    }
+    throw e
+  }
+}
+
+// every successful call says "online", so replays would overlap: one at a
+// time, or a queued change could be sent twice
+let replaying: Promise<unknown> | null = null
+
+/** Send the writes kept during an outage, one replay at a time. */
+export function replayOffline() {
+  const store = offlineStore()
+  if (replaying || !store || !offline.queued(store).length) return replaying
+  replaying = offline.replay(
+    store,
+    (method, params) => frappeFetch(`/api/method/${method}`, { method: "POST", body: JSON.stringify(params) }),
+    isNetworkError,
+    serverError,
+  ).finally(() => {
+    replaying = null
+    window.dispatchEvent(new Event("kamra:queue"))
   })
-  return data.message
+  return replaying
 }
 
 /** Call an allow_guest endpoint as a guest, whoever is logged in.
@@ -316,6 +406,9 @@ export interface WhoAmI {
   user: string
   full_name: string
   roles: string[]
+  /** {doctype: [permission types]} from Frappe's role permissions
+   *  (Role Permission Manager). Missing on an older server. */
+  can?: Record<string, string[]>
 }
 
 export const whoami = () => call<WhoAmI>("kamra.api.whoami")
@@ -360,6 +453,8 @@ export interface RoomRow {
   floor: string | null
   housekeeping_status: "Clean" | "Dirty" | "Inspected" | "Out of Order"
   occupancy_status: "Vacant" | "Occupied"
+  // held out of service today (Room Blocks); null when sellable
+  block?: { reason: string | null; to_date: string } | null
 }
 
 export interface Snapshot {
@@ -423,15 +518,24 @@ export interface BookingOptions {
   ota_channels?: string[]
   /** each OTA's default commission % (its Travel Agent record of type OTA) */
   ota_commission?: Record<string, number>
+  /** may type a night's price (Revenue Manager / Hotel Admin) */
+  can_set_rate?: boolean
   experiences: {
     name: string
     experience_name: string
     category: string | null
     price: number
     gst_rate: number
+    /** what the guest pays for one, where extras carry the levy */
+    levy_gross?: number
+    exempt_gross?: number
   }[]
   property: {
     sell_message: string | null
+    /** 0 when the hotel sells no day-use (hourly) stays */
+    offer_day_use?: 0 | 1
+    /** default length of a desk enquiry hold (Settings > Front Desk) */
+    desk_hold_hours?: number
     free_cancel_days: number
     cancellation_fee: "None" | "First Night" | "Full Stay"
     no_show_charge: "None" | "First Night" | "Full Stay"
@@ -440,6 +544,9 @@ export interface BookingOptions {
     pets_allowed: 0 | 1
     pet_charge: number
     pet_charge_basis: "Per stay" | "Per night"
+    /** the property charges a room levy (city tax) the desk can waive per stay */
+    has_levy: 0 | 1
+    room_levy_label: string
     /** the property's standard times, HH:MM */
     checkin_time: string
     checkout_time: string
@@ -450,7 +557,7 @@ export interface Quote {
   nights: number
   /** same-day stay: nights is 0 and one date is billed */
   day_use?: boolean
-  nightly: { date: string; rate: number }[]
+  nightly: { date: string; rate: number; hand_set?: boolean }[]
   room_total: number
   meal_total: number
   /** the rate plan the price is on - picked, or the company's negotiated one */
@@ -458,15 +565,27 @@ export interface Quote {
   /** guests above the room's capacity, at the price agreed on the booking */
   over_capacity_total?: number
   pet_charge?: number
+  /** the levy on the room, and on the extras where they carry it */
+  room_levy?: number
+  extras_levy?: number
+  levy_on_extras?: boolean
+  levy_label?: string
   discount: number
   /** long-stay discount already taken off room_total */
   long_stay?: { rule: string; min_nights: number; percent: number; amount: number } | null
+  /** early-bird or last-minute discount already taken off room_total */
+  booking_window?: {
+    rule: string; kind: "Early bird" | "Last minute"; days: number
+    discount_type: "Percent" | "Amount"; value: number; amount: number
+  } | null
   /** advance the stay's dates ask for: a season's %, else the property's */
   advance?: { percent: number; season: string | null; amount: number }
   amount_before_tax: number
   tax_percent: number
   tax_amount: number
   amount_after_tax: number
+  /** the desk books inside a cut-off or past the max advance with this warning */
+  restriction_warning?: string | null
   /** what cancelling would cost, judged from today by the same rules as
    * cancellation_preview - free_until is never in the past */
   cancellation?: CancellationOutlook
@@ -512,6 +631,16 @@ export interface PropertyRow {
 export const myProperties = () =>
   call<PropertyRow[]>("kamra.api.my_properties")
 
+/** The desk's shell takes one of the user's hotels as it loads. A screen
+ *  outside it has to do the same, or a device that has only opened that screen
+ *  keeps asking for the demo hotel. Keeps the hotel already held when the user
+ *  may open it, else takes their first. */
+export const pickOwnProperty = () =>
+  myProperties().then((mine) => {
+    if (mine.length && !mine.some((p) => p.name === getCurrentProperty()))
+      setCurrentProperty(mine[0].name)
+  })
+
 export const getSnapshot = (date?: string) =>
   call<Snapshot>("kamra.api.front_desk_snapshot", {
     property: getCurrentProperty(),
@@ -544,6 +673,13 @@ export interface QuoteParams {
   voucher_code?: string
   over_capacity_charge?: number
   pets?: number
+  /** 1 = this stay pays no room levy (city tax) */
+  levy_exempt?: number
+  /** nights the desk priced by hand; the rest are priced by Kamra */
+  night_prices?: NightPrice[]
+  /** a day-use slot (HH:MM): an Hourly or Block plan prices these hours */
+  check_in_time?: string
+  check_out_time?: string
 }
 
 export const getQuote = (params: QuoteParams) =>
@@ -616,6 +752,9 @@ export const createBooking = (
     ota_commission_pct?: number
     marketing_consent?: number
     market_segment?: string
+    /** "Held": an enquiry hold, released after hold_hours unless confirmed */
+    status?: "Held"
+    hold_hours?: number
   },
 ) =>
   call<{
@@ -641,10 +780,29 @@ export const declineBookingRequest = (reservation: string, reason: string) =>
     { reservation, reason },
   )
 
+/** Confirm a Held enquiry. Without `reprice`, a price that moved since the
+ *  hold comes back as price_changed and nothing is confirmed yet. */
+export const confirmHold = (reservation: string, reprice?: 0 | 1) =>
+  call<{
+    reservation: string
+    status: string
+    price_changed?: 1
+    held_total?: number
+    current_total?: number
+  }>("kamra.api.confirm_pending_reservation", { reservation, reprice })
+
 export const promoteWaitlist = (reservation: string) =>
   call<{ ok: boolean; reservation: string; room: string }>(
     "kamra.api.promote_waitlist",
     { reservation },
+  )
+
+export const changeWaitlistRoomType = (
+  reservation: string, room_type: string, keep_rate: boolean,
+) =>
+  call<{ ok: boolean; room_type: string; amount_after_tax?: number }>(
+    "kamra.api.change_waitlist_room_type",
+    { reservation, room_type, keep_rate: keep_rate ? 1 : 0 },
   )
 
 // --- Banquets: the function business, enquiry → event order → bill ---
@@ -675,6 +833,7 @@ export interface BanquetMenu {
   rate_per_pax: number
   min_pax: number
   gst_rate: number
+  rates_include_tax?: 0 | 1
   inclusions: string | null
   exclusions: string | null
   courses: BanquetMenuCourse[]
@@ -686,10 +845,13 @@ export interface BanquetService {
   uom: string
   rate: number
   gst_rate: number
+  rates_include_tax?: 0 | 1
   chargeable: 0 | 1
   is_alcohol: 0 | 1
   on_pack_list: 0 | 1
   description: string | null
+  /** units owned; 0 = not tracked on the equipment calendar */
+  stock_qty?: number
 }
 export interface BanquetVenue {
   name: string
@@ -703,13 +865,54 @@ export interface BanquetVenue {
   hourly_rate: number
   min_hours: number
   gst_rate: number
+  rates_include_tax?: 0 | 1
   setup_styles: string | null
   amenities: string | null
 }
+export interface EquipmentCalendar {
+  start: string
+  end: string
+  items: {
+    item: string
+    item_name: string
+    category: string
+    stock_qty: number
+    days: {
+      date: string
+      confirmed: number
+      tentative: number
+      over: boolean
+      functions: { function: string; customer_name: string; status: string; qty: number }[]
+    }[]
+  }[]
+}
+export interface BanquetPackage {
+  name: string
+  package_name: string
+  description: string | null
+  lines: Pick<FunctionItem, "item_name" | "item_type" | "uom" | "qty" | "rate" | "chargeable" | "rates_include_tax">[]
+  /** chargeable per-guest lines added up, and the flat part */
+  per_pax: number
+  flat: number
+  rates_include_tax: boolean
+}
+
+export interface BanquetTemplate {
+  name: string
+  template_name: string
+  event_type: string | null
+  venue: string | null
+  setup: Record<string, string | number | null>
+  tasks: number
+  lines: number
+}
+
 export interface BanquetCatalogue {
   menus: BanquetMenu[]
   services: BanquetService[]
   venues: BanquetVenue[]
+  packages: BanquetPackage[]
+  templates: BanquetTemplate[]
 }
 
 export interface FunctionItem {
@@ -726,6 +929,7 @@ export interface FunctionItem {
   chargeable: 0 | 1
   is_alcohol: 0 | 1
   on_pack_list: 0 | 1
+  rates_include_tax?: 0 | 1
   tax_exempt: 0 | 1
   amount: number
   net_amount: number
@@ -743,6 +947,8 @@ export interface PaymentTerm {
   status: "Pending" | "Overdue" | "Received" | "Waived"
   received_on: string | null
   reference: string | null
+  payment_link_url?: string | null
+  guest_reminded_on?: string | null
 }
 export interface OpenItem {
   name: string
@@ -856,6 +1062,22 @@ export interface FunctionSheet {
   beo_number: string | null
   beo_generated_on: string | null
   contract_signed_on: string | null
+  contract_signed_by?: string | null
+  contract_file?: string | null
+  contract_recorded_by?: string | null
+  tasting_status?: "" | "Requested" | "Scheduled" | "Done" | "Waived" | null
+  tasting_on?: string | null
+  tasting_pax?: number | null
+  tasting_chef?: string | null
+  tasting_notes?: string | null
+  tasting_invited_on?: string | null
+  wifi_ssid?: string | null
+  wifi_password?: string | null
+  speed_test_mbps?: number | null
+  av_notes?: string | null
+  staff_male?: number | null
+  staff_female?: number | null
+  bar_setup?: "" | "No" | "Yes" | null
   payment_terms_note: string | null
   requirements: string | null
   beo_notes: string | null
@@ -970,6 +1192,8 @@ export interface BanquetPipeline {
     pipeline_value: number
     outstanding: number
     conversion_rate: number | null
+    /** each stage at its odds: Enquiry 20%, Tentative 50%, Confirmed 100% */
+    weighted_value?: number
   }
   lost_reasons: { reason: string; count: number }[]
 }
@@ -1014,6 +1238,8 @@ export interface BanquetDocument {
   totals: {
     subtotal: number
     discount: number
+    service_charge: number
+    service_charge_percent: number
     taxable: number
     tax: number
     grand_total: number
@@ -1294,6 +1520,9 @@ export interface KitchenIndent {
     category: string | null
     uom: string
     required: number
+    /** What this function has already had off the shelf, and what is left. */
+    issued: number
+    to_issue: number
     on_hand: number
     short_by: number
     cost: number
@@ -1464,6 +1693,34 @@ export const banquet = {
     call("kamra.banquet.save_items", { function: fn, items }),
   removeItem: (fn: string, row: string) =>
     call("kamra.banquet.remove_item", { function: fn, row }),
+  applyPackage: (fn: string, pkg: string) =>
+    call("kamra.banquet.apply_package", { function: fn, package: pkg }),
+  savePackage: (fn: string, packageName: string) =>
+    call<{ ok: boolean; name: string; replaced: boolean }>(
+      "kamra.banquet.save_package", { function: fn, package_name: packageName }),
+  deletePackage: (name: string) =>
+    call<{ ok: boolean }>("kamra.banquet.delete_package", { name }),
+  saveTemplate: (fn: string, templateName: string) =>
+    call<{ ok: boolean; name: string; replaced: boolean }>(
+      "kamra.banquet.save_event_template", { function: fn, template_name: templateName }),
+  deleteTemplate: (name: string) =>
+    call<{ ok: boolean }>("kamra.banquet.delete_event_template", { name }),
+  /** Mark the contract signed (or `signed: 0` to take it off); a file goes
+   *  up with it as the scan of the signed copy. */
+  recordContract: (
+    fn: string,
+    params: { signed?: number; signed_on?: string | null; signed_by?: string | null },
+    file?: File | null,
+  ) => {
+    const fields: Record<string, string> = Object.fromEntries(
+      Object.entries({ function: fn, ...params })
+        .filter(([, v]) => v != null && v !== "")
+        .map(([k, v]) => [k, String(v)]),
+    )
+    return file
+      ? uploadTo("kamra.banquet.record_contract", file, fields)
+      : call("kamra.banquet.record_contract", fields)
+  },
 
   negotiate: (fn: string, params: Record<string, unknown>) =>
     call<{
@@ -1537,8 +1794,9 @@ export const banquet = {
     }>("kamra.banquet.compose_menu", { function: fn, menu, picks }),
 
   // the kitchen, and the night itself
-  indent: (fn: string) =>
-    call<KitchenIndent>("kamra.banquet.kitchen_indent", { function: fn }),
+  /** `outlet` counts on hand and short on that outlet's shelf only. */
+  indent: (fn: string, outlet?: string) =>
+    call<KitchenIndent>("kamra.banquet.kitchen_indent", { function: fn, ...(outlet ? { outlet } : {}) }),
   issueIndent: (fn: string, outlet: string) =>
     call<{ ok: boolean; issued: number }>("kamra.banquet.issue_indent", {
       function: fn,
@@ -1660,6 +1918,23 @@ export const banquet = {
         }[]
       }[]
     }>("kamra.banquet_ops.function_tasks", { function: fn }),
+  scheduleTasting: (fn: string, tastingOn: string, opts?: { pax?: number; chef?: string; notes?: string }) =>
+    call<{ ok: boolean; tasting_status: string; tasting_on: string; emailed: boolean }>(
+      "kamra.banquet_ops.schedule_tasting",
+      { function: fn, tasting_on: tastingOn, pax: opts?.pax ?? null, chef: opts?.chef ?? null, notes: opts?.notes ?? null },
+    ),
+  recordTasting: (fn: string, outcome: "Done" | "Waived", notes?: string) =>
+    call<{ ok: boolean; tasting_status: string }>("kamra.banquet_ops.record_tasting", {
+      function: fn, outcome, notes: notes ?? null,
+    }),
+  sendPaymentLink: (fn: string, term: string, channels: string[] = ["email"]) =>
+    call<{ url: string; amount: number; currency: string; sent: string[]; test_mode: boolean }>(
+      "kamra.banquet_ops.send_payment_link", { function: fn, term, channels },
+    ),
+  equipmentCalendar: (startDate?: string, days = 30) =>
+    call<EquipmentCalendar>("kamra.banquet_ops.equipment_calendar", {
+      property: getCurrentProperty(), start_date: startDate ?? null, days,
+    }),
   completeFunctionTask: (task: string, done = true) =>
     call<{ ok: boolean; name: string; status: string }>(
       "kamra.banquet_ops.complete_function_task",
@@ -1674,6 +1949,7 @@ export const banquet = {
       ok: boolean
       folio: string
       posted: { item_name: string; amount: number }[]
+      payments: { mode: string; amount: number; reference: string }[]
       settle_separately: { item_name: string; amount: number }[]
       note: string | null
     }>("kamra.banquet.post_to_folio", { function: fn, folio: folio ?? null }),
@@ -1683,7 +1959,8 @@ export const banquet = {
 export interface ChatMsg {
   role: "user" | "assistant"
   content: string
-  actions?: { tool: string; ok: boolean }[]
+  /** pending: proposed, runs only when the user presses Confirm */
+  actions?: { tool: string; ok: boolean; pending?: boolean }[]
   /** Stays and quotes the turn touched (kamra.assistant._turn_cards). */
   cards?: import("../components/AgentCards").AgentCard[]
   /** Tap answers under a guided question (components/AgentGuide). */
@@ -1735,13 +2012,20 @@ export interface ReservationDetail {
   /** set when the stay is one room of a group booking */
   group: { name: string; group_name: string; rooms: number; to_check_in: number } | null
   status: string
+  /** Held / Pending Payment: seconds until the hold is released */
+  hold_seconds_left: number | null
   source: string | null
   channel: string | null
+  ota_ref?: string | null
   booking_type: string | null
   property: string
   check_in_date: string
   check_out_date: string
   nights: number
+  is_day_use?: number
+  /** "HH:MM", or null when none was set */
+  planned_check_in_time?: string | null
+  planned_check_out_time?: string | null
   adults: number
   children: number
   room: string | null
@@ -1888,11 +2172,13 @@ export const amendStayPreview = (
   reservation: string,
   check_in_date: string,
   check_out_date: string,
+  early_arrival = 0,
 ) =>
   call<RepricePreview>("kamra.api.amend_stay_preview", {
     reservation,
     check_in_date,
     check_out_date,
+    early_arrival,
   })
 
 export const amendStay = (
